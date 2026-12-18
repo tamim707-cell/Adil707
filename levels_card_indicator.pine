@@ -1,0 +1,246 @@
+//@version=6
+// =============================================================================
+//  بطاقة المستويات — دعوم / مقاومات / سيولة / نشاط / أسهم حرة  (السوق الأمريكي)
+//  Levels Card — Support / Resistance / Liquidity / Activity / Float (US stocks)
+// -----------------------------------------------------------------------------
+//  يعرض نفس مخرجات بطاقة التلغرام:
+//    السعر | الفاصل | المقاومات (3) | الدعوم (2) | السلبية بكسر X والإغلاق تحته
+//    حقق: أعلى سعر اليوم (% من إغلاق أمس) | الحجم | السيولة | النشاط | الأسهم الحرة
+//  + خطوط المستويات على الشارت + تنبيه alert() بنص البطاقة جاهز لبوت تلغرام.
+//
+//  ملاحظة البيانات: مؤشرات Pine تعمل على خوادم TradingView ولا تستطيع جلب بيانات
+//  من منصة خارجية (دراية أو غيرها). البيانات اللحظية تأتي من مزوّد TradingView.
+// =============================================================================
+indicator("بطاقة المستويات | Levels Card", shorttitle = "Levels Card", overlay = true, max_lines_count = 20, max_labels_count = 20)
+
+// -----------------------------------------------------------------------------
+//  Inputs
+// -----------------------------------------------------------------------------
+grpLv  = "المستويات"
+pivLen    = input.int(5, "قوة البيفوت (شموع يمين/يسار)", minval = 2, group = grpLv)
+maxLevels = input.int(60, "أقصى عدد مستويات محفوظة", minval = 10, maxval = 300, group = grpLv)
+tolPct    = input.float(0.6, "دمج المستويات المتقاربة (%)", minval = 0.0, step = 0.1, group = grpLv)
+atrLen    = input.int(14, "ATR (للمستويات الاحتياطية)", minval = 1, group = grpLv)
+
+grpAct = "النشاط"
+cmfLen    = input.int(20, "طول Chaikin Money Flow", minval = 2, group = grpAct)
+cmfTh     = input.float(0.05, "حد التجميع/التوزيع (CMF)", step = 0.01, group = grpAct)
+rvolTh    = input.float(1.5, "حد الحجم النسبي لاعتباره (جملة)", step = 0.1, group = grpAct)
+avgDays   = input.int(20, "متوسط الحجم اليومي (أيام)", minval = 2, group = grpAct)
+
+grpUi  = "العرض"
+showTable = input.bool(true, "إظهار البطاقة", group = grpUi)
+tblPosIn  = input.string("أعلى يمين", "مكان البطاقة", options = ["أعلى يمين", "أعلى يسار", "أسفل يمين", "أسفل يسار"], group = grpUi)
+showLines = input.bool(true, "رسم خطوط المستويات", group = grpUi)
+lineExt   = input.int(30, "امتداد الخطوط (شموع)", minval = 5, group = grpUi)
+txtSize   = input.string("normal", "حجم الخط", options = ["small", "normal", "large"], group = grpUi)
+
+grpAl  = "التنبيهات"
+alertCard = input.bool(true, "إرسال نص البطاقة مع كل إغلاق شمعة (alert)", group = grpAl)
+
+// -----------------------------------------------------------------------------
+//  Helpers
+// -----------------------------------------------------------------------------
+fmtNum(float v) =>
+    na(v) ? "—" : v >= 1e9 ? str.tostring(v / 1e9, "#.##") + "B" : v >= 1e6 ? str.tostring(v / 1e6, "#.##") + "M" : v >= 1e3 ? str.tostring(v / 1e3, "#.##") + "K" : str.tostring(v, "#")
+
+fmtPx(float v) =>
+    na(v) ? "—" : str.tostring(v, format.mintick)
+
+tfText() =>
+    string out = timeframe.period
+    if timeframe.isseconds
+        out := str.tostring(timeframe.multiplier) + " ثانية"
+    else if timeframe.isintraday
+        out := timeframe.multiplier % 60 == 0 ? str.tostring(int(timeframe.multiplier / 60)) + " ساعة" : str.tostring(timeframe.multiplier) + " دقيقة"
+    else if timeframe.isdaily
+        out := "يومي"
+    else if timeframe.isweekly
+        out := "أسبوعي"
+    else if timeframe.ismonthly
+        out := "شهري"
+    out
+
+// أقرب n مستويات فوق السعر (تصاعدي) مع دمج المتقارب
+levelsAbove(array<float> src, float ref, float t, int n) =>
+    sorted = src.copy()
+    sorted.sort(order.ascending)
+    out = array.new<float>()
+    for v in sorted
+        if out.size() < n and v > ref * (1 + t)
+            if out.size() == 0
+                out.push(v)
+            else if v > out.last() * (1 + t)
+                out.push(v)
+    out
+
+// أقرب n مستويات تحت السعر (تنازلي) مع دمج المتقارب
+levelsBelow(array<float> src, float ref, float t, int n) =>
+    sorted = src.copy()
+    sorted.sort(order.descending)
+    out = array.new<float>()
+    for v in sorted
+        if out.size() < n and v < ref * (1 - t)
+            if out.size() == 0
+                out.push(v)
+            else if v < out.last() * (1 - t)
+                out.push(v)
+    out
+
+// إكمال المستويات الناقصة بمضاعفات ATR (عند قمة تاريخية أو بيانات قليلة)
+fillLevels(array<float> arr, float ref, float step, int n, bool up) =>
+    while arr.size() < n
+        b0 = arr.size() == 0 ? ref : arr.last()
+        arr.push(up ? b0 + step : math.max(b0 - step, 0.0001))
+    arr
+
+// -----------------------------------------------------------------------------
+//  1) مستويات الدعم والمقاومة من القمم والقيعان (Pivots)
+// -----------------------------------------------------------------------------
+var array<float> lvls = array.new<float>()
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+if not na(ph)
+    lvls.unshift(ph)
+if not na(pl)
+    lvls.unshift(pl)
+while lvls.size() > maxLevels
+    lvls.pop()
+
+atrV = ta.atr(atrLen)
+tol  = tolPct / 100
+
+// -----------------------------------------------------------------------------
+//  2) بيانات اليوم: أعلى سعر، الحجم، السيولة (حجم × متوسط السعر)
+// -----------------------------------------------------------------------------
+prevClose = request.security(syminfo.tickerid, "D", close[1], lookahead = barmerge.lookahead_on)
+avgDVol   = request.security(syminfo.tickerid, "D", ta.sma(volume, avgDays)[1], lookahead = barmerge.lookahead_on)
+
+var float dHigh = na
+var float dVol  = 0.0
+var float dVal  = 0.0
+newDay = timeframe.isintraday ? timeframe.change("D") : true
+if newDay
+    dHigh := high
+    dVol  := nz(volume)
+    dVal  := nz(volume) * hlc3
+else
+    dHigh := na(dHigh) ? high : math.max(dHigh, high)
+    dVol  += nz(volume)
+    dVal  += nz(volume) * hlc3
+
+base    = timeframe.isintraday or timeframe.isdaily ? prevClose : close[1]
+gainPct = base > 0 ? (dHigh - base) / base * 100 : na
+chgPct  = base > 0 ? (close - base) / base * 100 : na
+rvol    = avgDVol > 0 ? dVol / avgDVol : na
+
+// -----------------------------------------------------------------------------
+//  3) النشاط: Chaikin Money Flow + الحجم النسبي
+//     تقدير إحصائي وليس بيانات أوامر فعلية (TradingView لا يوفر هوية المتداولين)
+// -----------------------------------------------------------------------------
+mfm = high != low ? ((close - low) - (high - close)) / (high - low) : 0.0
+cmf = math.sum(mfm * nz(volume), cmfLen) / math.max(math.sum(nz(volume), cmfLen), 1)
+big = not na(rvol) and rvol >= rvolTh
+activity = cmf > cmfTh ? (big ? "مجمّع الجملة" : "تجميع تجزئة") : cmf < -cmfTh ? (big ? "موزع الجملة" : "تصريف تجزئة") : "محايد"
+
+// -----------------------------------------------------------------------------
+//  4) الأسهم الحرة (Float) من بيانات TradingView الأساسية
+// -----------------------------------------------------------------------------
+floatSh = syminfo.shares_outstanding_float
+
+// -----------------------------------------------------------------------------
+//  5) حساب المستويات النهائية + الرسم + البطاقة (على آخر شمعة فقط)
+// -----------------------------------------------------------------------------
+var array<line>  drawn  = array.new<line>()
+var array<label> tags   = array.new<label>()
+var table card = na
+pos = tblPosIn == "أعلى يمين" ? position.top_right : tblPosIn == "أعلى يسار" ? position.top_left : tblPosIn == "أسفل يمين" ? position.bottom_right : position.bottom_left
+ts  = txtSize == "small" ? size.small : txtSize == "large" ? size.large : size.normal
+
+res = fillLevels(levelsAbove(lvls, close, tol, 3), close, atrV, 3, true)
+sup = fillLevels(levelsBelow(lvls, close, tol, 3), close, atrV, 3, false)
+r1  = res.get(0)
+r2  = res.get(1)
+r3  = res.get(2)
+s1  = sup.get(0)
+s2  = sup.get(1)
+brk = sup.get(2)   // المستوى الثالث تحت السعر = السلبية بكسره
+
+drawLvl(float y, color c, string txt, string st) =>
+    l  = line.new(bar_index - lineExt, y, bar_index + 5, y, color = c, width = 2, style = st)
+    lb = label.new(bar_index + 5, y, txt + " " + fmtPx(y), style = label.style_label_left, color = color.new(c, 20), textcolor = color.white, size = size.small)
+    [l, lb]
+
+if barstate.islast
+    // حذف الرسم القديم
+    for l in drawn
+        l.delete()
+    for lb in tags
+        lb.delete()
+    drawn.clear()
+    tags.clear()
+
+    if showLines
+        [a1, b1] = drawLvl(r1, color.green, "م1", line.style_solid)
+        [a2, b2] = drawLvl(r2, color.green, "م2", line.style_solid)
+        [a3, b3] = drawLvl(r3, color.green, "م3", line.style_solid)
+        [a4, b4] = drawLvl(s1, color.red, "د1", line.style_solid)
+        [a5, b5] = drawLvl(s2, color.red, "د2", line.style_solid)
+        [a6, b6] = drawLvl(brk, color.maroon, "كسر", line.style_dashed)
+        drawn := array.from(a1, a2, a3, a4, a5, a6)
+        tags  := array.from(b1, b2, b3, b4, b5, b6)
+
+    if showTable
+        if na(card)
+            card := table.new(pos, 2, 13, bgcolor = color.new(#0d1b4c, 5), border_color = color.new(#3a5bd9, 40), border_width = 1, frame_color = #3a5bd9, frame_width = 2)
+        bg  = color.new(#0d1b4c, 5)
+        wt  = color.white
+        gr  = #22c55e
+        rd  = #ef4444
+        gd  = #facc15
+        rows = array.from(
+             "🔷 " + syminfo.ticker, "",
+             fmtPx(close) + "  (" + str.tostring(chgPct, "#.##") + "%)", "السعر",
+             tfText(), "الفاصل",
+             fmtPx(r1) + " ← " + fmtPx(r2) + " ← " + fmtPx(r3), "🟢 المقاومات",
+             fmtPx(s1) + " ← " + fmtPx(s2), "🔴 الدعوم",
+             fmtPx(brk) + " والإغلاق تحته", "🔴 السلبية بكسر",
+             fmtPx(dHigh) + "  (" + str.tostring(gainPct, "#.##") + "%)", "🏆 حقق",
+             fmtNum(dVol) + (na(rvol) ? "" : "  (x" + str.tostring(rvol, "#.#") + ")"), "الحجم",
+             fmtNum(dVal) + "+", "السيولة",
+             activity, "النشاط",
+             fmtNum(floatSh), "الأسهم الحرة",
+             "ارفع وقفك مع كل صعود", "",
+             "⚠️ ليست توصية | مسؤوليتك", "")
+        for i = 0 to 12
+            v = rows.get(i * 2)
+            k = rows.get(i * 2 + 1)
+            vc = i == 3 ? gr : i == 4 or i == 5 ? rd : i == 6 ? gd : i == 9 ? (str.contains(activity, "تجميع") or str.contains(activity, "مجمّع") ? gr : str.contains(activity, "محايد") ? wt : rd) : wt
+            card.cell(1, i, k, text_color = color.silver, text_size = ts, text_halign = text.align_right, bgcolor = bg)
+            card.cell(0, i, v, text_color = vc, text_size = ts, text_halign = text.align_right, bgcolor = bg)
+        card.merge_cells(0, 0, 1, 0)
+        card.merge_cells(0, 11, 1, 11)
+        card.merge_cells(0, 12, 1, 12)
+
+// -----------------------------------------------------------------------------
+//  6) التنبيهات
+// -----------------------------------------------------------------------------
+cardText = "🔷 " + syminfo.ticker +
+     "\nالسعر: " + fmtPx(close) +
+     "\nالفاصل: " + tfText() +
+     "\n\n🟢 المقاومات: " + fmtPx(r1) + " ← " + fmtPx(r2) + " ← " + fmtPx(r3) +
+     "\n\n🔴 الدعوم: " + fmtPx(s2) + " ← " + fmtPx(s1) +
+     "\n🔴 السلبية بكسر " + fmtPx(brk) + " والإغلاق تحته." +
+     "\n\n🏆 حقق: " + fmtPx(dHigh) + " (" + str.tostring(gainPct, "#.##") + "%)" +
+     "\nارفع وقفك مع كل صعود" +
+     "\nالحجم: " + fmtNum(dVol) +
+     "\nالسيولة: " + fmtNum(dVal) + "+" +
+     "\n\nالنشاط: " + activity +
+     "\nالأسهم الحرة: " + fmtNum(floatSh) +
+     "\n\n⚠️ ليست توصية | مسؤوليتك"
+
+if alertCard and barstate.isconfirmed
+    alert(cardText, alert.freq_once_per_bar_close)
+
+alertcondition(ta.crossover(close, r1[1]), "اختراق المقاومة الأولى", "{{ticker}} اخترق المقاومة الأولى عند {{close}}")
+alertcondition(ta.crossunder(close, brk[1]), "كسر مستوى السلبية", "{{ticker}} أغلق تحت مستوى السلبية عند {{close}}")
